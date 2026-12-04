@@ -71,6 +71,7 @@ final class ThumbnailEntry {
     private weak var manager: ThumbnailManager?
     private var timer: Timer?
     private var hovering = false
+    private var dragging = false
     let hover = Box(false)
 
     init(item: CaptureItem, manager: ThumbnailManager) {
@@ -91,7 +92,8 @@ final class ThumbnailEntry {
         panel.hidesOnDeactivate = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         panel.alphaValue = 0
-        let host = FirstMouseHostingView(rootView: ThumbnailView(image: item.nsImage, entry: self, hover: hover))
+        let host = ThumbnailHostingView(rootView: ThumbnailView(image: item.nsImage, entry: self, hover: hover))
+        host.entry = self
         let container = HoverTrackingView(frame: NSRect(origin: .zero, size: size))
         host.frame = container.bounds
         host.autoresizingMask = [.width, .height]
@@ -107,7 +109,7 @@ final class ThumbnailEntry {
     func scheduleDismiss() {
         cancelTimer()
         let d = Prefs.thumbnailDuration
-        guard d > 0, !hovering else { return }
+        guard d > 0, !hovering, !dragging else { return }
         timer = Timer.scheduledTimer(withTimeInterval: d, repeats: false) { [weak self] _ in
             Task { @MainActor in self?.close() }
         }
@@ -119,6 +121,7 @@ final class ThumbnailEntry {
     }
 
     func hoverChanged(_ inside: Bool) {
+        guard !dragging else { return }
         hovering = inside
         if inside { cancelTimer() } else { scheduleDismiss() }
     }
@@ -153,15 +156,18 @@ final class ThumbnailEntry {
         let panel = NSSavePanel()
         panel.nameFieldStringValue = ImageUtils.fileName(for: item.date) + ".png"
         panel.allowedContentTypes = [.png, .jpeg]
-        if panel.runModal() == .OK, let url = panel.url {
-            do {
-                try ImageUtils.save(item.image, pps: item.pps, to: url)
-                item.fileURL = url
-            } catch {
-                Toast.show("Save failed: \(error.localizedDescription)")
-            }
+        guard panel.runModal() == .OK, let url = panel.url else {
+            scheduleDismiss()  // cancelled: keep the preview
+            return
         }
-        close()
+        do {
+            try ImageUtils.save(item.image, pps: item.pps, to: url)
+            item.fileURL = url
+            close()
+        } catch {
+            Toast.show("Save failed: \(error.localizedDescription)")
+            scheduleDismiss()
+        }
     }
 
     func edit() {
@@ -180,9 +186,77 @@ final class ThumbnailEntry {
         PinController.pin(image: item.image, pps: item.pps, frame: item.originRect)
     }
 
-    func dragProvider() -> NSItemProvider {
-        guard let url = item.dragURL() else { return NSItemProvider() }
-        return NSItemProvider(contentsOf: url) ?? NSItemProvider()
+    // MARK: Drag & drop
+
+    /// Like macOS's own thumbnail: hide while dragging, close if the drop is accepted, come back otherwise.
+    func dragBegan() {
+        dragging = true
+        cancelTimer()
+        hover.value = false
+        panel.alphaValue = 0
+    }
+
+    func dragEnded(accepted: Bool) {
+        dragging = false
+        hovering = false
+        if accepted {
+            close()
+        } else {
+            NSAnimationContext.runAnimationGroup { $0.duration = 0.15; panel.animator().alphaValue = 1 }
+            scheduleDismiss()
+        }
+    }
+}
+
+/// Hosts the SwiftUI thumbnail and starts an AppKit drag session (which, unlike SwiftUI's `.onDrag`,
+/// reports whether the drop was accepted).
+final class ThumbnailHostingView<Content: View>: NSHostingView<Content> {
+    weak var entry: ThumbnailEntry? {
+        didSet { dragSource.entry = entry }
+    }
+    private let dragSource = ThumbnailDragSource()
+    private var mouseDownPoint: NSPoint?
+    private var dragStarted = false
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+        mouseDownPoint = event.locationInWindow
+        dragStarted = false
+        super.mouseDown(with: event)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard !dragStarted, let start = mouseDownPoint, let entry else { return }
+        let p = event.locationInWindow
+        guard hypot(p.x - start.x, p.y - start.y) > 4 else { return }
+        guard let url = entry.item.dragURL() else { return }
+        dragStarted = true
+        let item = NSDraggingItem(pasteboardWriter: url as NSURL)
+        item.setDraggingFrame(bounds, contents: entry.item.nsImage)
+        let session = beginDraggingSession(with: [item], event: event, source: dragSource)
+        session.animatesToStartingPositionsOnCancelOrFail = false
+        entry.dragBegan()
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        mouseDownPoint = nil
+        if dragStarted { dragStarted = false; return }
+        super.mouseUp(with: event)
+    }
+}
+
+/// Separate object because NSHostingView's own NSDraggingSource methods can't be overridden.
+final class ThumbnailDragSource: NSObject, NSDraggingSource {
+    weak var entry: ThumbnailEntry?
+
+    func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
+        context == .outsideApplication ? [.copy] : []
+    }
+
+    func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
+        let accepted = operation != []
+        MainActor.assumeIsolated { entry?.dragEnded(accepted: accepted) }
     }
 }
 
@@ -230,7 +304,6 @@ struct ThumbnailView: View {
         }
         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Color.white.opacity(0.35), lineWidth: 1))
-        .onDrag { entry.dragProvider() }
     }
 
     private func circleButton(_ symbol: String, help: String, action: @escaping () -> Void) -> some View {
