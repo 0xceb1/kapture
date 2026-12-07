@@ -69,6 +69,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         editItem.submenu = edit
         main.addItem(editItem)
 
+        let viewItem = NSMenuItem()
+        let view = NSMenu(title: "View")
+        view.addItem(withTitle: "Zoom In", action: #selector(EditorCanvas.zoomIn(_:)), keyEquivalent: "=")
+        view.addItem(withTitle: "Zoom Out", action: #selector(EditorCanvas.zoomOut(_:)), keyEquivalent: "-")
+        view.addItem(withTitle: "Actual Size", action: #selector(EditorCanvas.zoomToActualSize(_:)), keyEquivalent: "0")
+        view.addItem(withTitle: "Zoom to Fit", action: #selector(EditorCanvas.zoomToFit(_:)), keyEquivalent: "9")
+        view.addItem(.separator())
+        view.addItem(withTitle: "Keyboard Shortcuts", action: #selector(EditorCanvas.toggleShortcuts(_:)), keyEquivalent: "/")
+        viewItem.submenu = view
+        main.addItem(viewItem)
+
         NSApp.mainMenu = main
     }
 

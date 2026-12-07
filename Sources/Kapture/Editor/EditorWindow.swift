@@ -17,6 +17,7 @@ final class EditorState: ObservableObject {
     @Published var selectedTool: Tool?
     @Published var cropAspect: CropAspect = .free
     @Published var cropPortrait = false
+    @Published var showShortcuts = false
     private(set) var recentTools: [Tool] = [.arrow]
 
     /// The tool to return to after cropping.
@@ -140,9 +141,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSTool
         scrollView.minMagnification = 0.05
         scrollView.maxMagnification = 8
         scrollView.automaticallyAdjustsContentInsets = false
-        scrollView.drawsBackground = true
-        scrollView.backgroundColor = NSColor(name: nil) { $0.bestMatch(from: [.darkAqua]) != nil
-            ? NSColor(white: 0.11, alpha: 1) : NSColor(white: 0.9, alpha: 1) }
+        scrollView.drawsBackground = false  // the SwiftUI dot grid shows through
         canvas.controller = self
 
         window.contentView = NSHostingView(rootView: EditorRootView(state: state, controller: self))
@@ -306,13 +305,19 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSTool
     }
 
     func zoom(to mag: CGFloat) {
-        scrollView.setMagnification(mag, centeredAt: NSPoint(x: canvas.visibleRect.midX, y: canvas.visibleRect.midY))
-        updateZoomText()
+        let m = min(max(mag, scrollView.minMagnification), scrollView.maxMagnification)
+        let center = NSPoint(x: canvas.visibleRect.midX, y: canvas.visibleRect.midY)
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.18
+            scrollView.animator().setMagnification(m, centeredAt: center)
+        }
+        setZoomText(m)
     }
 
     func actualSize() { zoom(to: 1) }
 
-    private func updateZoomText() { state.zoomText = "\(Int((scrollView.magnification * 100).rounded()))%" }
+    private func updateZoomText() { setZoomText(scrollView.magnification) }
+    private func setZoomText(_ m: CGFloat) { state.zoomText = "\(Int((m * 100).rounded()))%" }
 
     func documentChanged() {
         state.canUndo = doc.canUndo
@@ -458,6 +463,57 @@ extension View {
     }
 }
 
+extension View {
+    /// A faint capsule behind the view while the pointer is over it.
+    func hoverHighlight(_ enabled: Bool = true) -> some View { modifier(HoverHighlight(enabled: enabled)) }
+}
+
+struct HoverHighlight: ViewModifier {
+    let enabled: Bool
+    @State private var hovering = false
+
+    func body(content: Content) -> some View {
+        content
+            .background(enabled && hovering ? Color.primary.opacity(0.08) : .clear, in: Capsule())
+            .onHover { hovering = $0 }
+            .animation(.easeOut(duration: 0.12), value: hovering)
+    }
+}
+
+/// Lets neighbouring glass shapes blend and morph into each other on macOS 26+.
+struct GlassGroup<Content: View>: View {
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        if #available(macOS 26, *) {
+            GlassEffectContainer(spacing: 8) { content }
+        } else {
+            content
+        }
+    }
+}
+
+/// Neutral backdrop with a fixed-size dot grid (drawn behind the scroll view so it doesn't scale with zoom).
+struct DotGrid: View {
+    static let background = NSColor(name: nil) {
+        $0.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? NSColor(white: 0.11, alpha: 1) : NSColor(white: 0.9, alpha: 1)
+    }
+
+    var body: some View {
+        Canvas { ctx, size in
+            let step: CGFloat = 22, r: CGFloat = 1
+            var dots = Path()
+            for x in stride(from: step / 2, to: size.width, by: step) {
+                for y in stride(from: step / 2, to: size.height, by: step) {
+                    dots.addEllipse(in: CGRect(x: x - r, y: y - r, width: 2 * r, height: 2 * r))
+                }
+            }
+            ctx.fill(dots, with: .color(.primary.opacity(0.13)))
+        }
+        .background(Color(nsColor: Self.background))
+    }
+}
+
 /// Pops up a menu at the mouse (used where a SwiftUI `Menu` can't be styled like the surrounding buttons).
 @MainActor func popUpMenu(_ items: [NSMenuItem]) {
     let m = NSMenu()
@@ -470,9 +526,12 @@ struct EditorRootView: View {
     let controller: EditorWindowController
 
     var body: some View {
-        ScrollContainer(view: controller.scrollView)
-            .ignoresSafeArea()
+        ZStack {
+            DotGrid().ignoresSafeArea()
+            ScrollContainer(view: controller.scrollView).ignoresSafeArea()
+        }
             .overlay(alignment: .bottom) {
+                GlassGroup {
                 VStack(spacing: 8) {
                     Group {
                         if state.tool == .crop {
@@ -484,12 +543,114 @@ struct EditorRootView: View {
                     .transition(.move(edge: .bottom).combined(with: .opacity))
                     ToolPalette(state: state)
                 }
+                }
                 .padding(.bottom, 14)
                 .animation(.snappy(duration: 0.2), value: state.tool == .crop ? nil : state.styledTool)
             }
             .overlay(alignment: .bottomTrailing) {
                 ZoomPill(state: state, controller: controller).padding(14)
             }
+            .overlay(alignment: .bottomLeading) {
+                Button { state.showShortcuts.toggle() } label: {
+                    Image(systemName: "keyboard")
+                        .font(.system(size: 13, weight: .medium))
+                        .frame(width: 34, height: 30)
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .floatingGlass(Capsule())
+                .help("Keyboard Shortcuts (?)")
+                .padding(14)
+            }
+            .overlay {
+                if state.showShortcuts {
+                    ShortcutsOverlay { state.showShortcuts = false }
+                        .transition(.opacity.combined(with: .scale(scale: 0.97)))
+                }
+            }
+            .animation(.snappy(duration: 0.2), value: state.showShortcuts)
+    }
+}
+
+/// Cheat sheet for every editor shortcut. Esc, ? or a click outside closes it.
+struct ShortcutsOverlay: View {
+    let dismiss: () -> Void
+
+    private typealias Section = (title: String, rows: [(keys: [String], label: String)])
+
+    /// Width of the key column in each column of sections.
+    private static let keyWidths: [CGFloat] = [24, 96, 74]
+
+    private static let columns: [[Section]] = [
+        [("Tools", Tool.allCases.map { ([$0.shortcut.uppercased()], $0.name) })],
+        [("Editing", [(["⇧", "drag"], "Constrain angle / square"),
+                      (["⌘", "drag"], "Move any annotation"),
+                      (["⌫"], "Delete selection"),
+                      (["←↑↓→"], "Nudge (⇧ for 10 pt)"),
+                      (["double-click"], "Edit text"),
+                      (["esc"], "Deselect"),
+                      (["⌘", "Z"], "Undo"),
+                      (["⇧", "⌘", "Z"], "Redo")]),
+         ("Crop", [(["↩"], "Apply"),
+                   (["esc"], "Cancel"),
+                   (["⇧", "drag"], "Keep proportions")])],
+        [("View", [(["⌘", "="], "Zoom in"),
+                   (["⌘", "−"], "Zoom out"),
+                   (["⌘", "0"], "Actual size"),
+                   (["⌘", "9"], "Zoom to fit"),
+                   (["pinch"], "Zoom")]),
+         ("Output", [(["⌘", "C"], "Copy"),
+                     (["⌘", "S"], "Save"),
+                     (["⇧", "⌘", "S"], "Save as…"),
+                     (["⌘", "↩"], "Copy, save & close"),
+                     (["?"], "Show / hide this sheet")])],
+    ]
+
+    var body: some View {
+        ZStack {
+            Color.black.opacity(0.25)
+                .ignoresSafeArea()
+                .contentShape(Rectangle())
+                .onTapGesture(perform: dismiss)
+            VStack(alignment: .leading, spacing: 14) {
+                Text("Keyboard Shortcuts").font(.headline)
+                HStack(alignment: .top, spacing: 28) {
+                    ForEach(Self.columns.indices, id: \.self) { c in
+                        VStack(alignment: .leading, spacing: 14) {
+                            ForEach(Self.columns[c].indices, id: \.self) { i in
+                                section(Self.columns[c][i], keyWidth: Self.keyWidths[c])
+                            }
+                        }
+                    }
+                }
+            }
+            .padding(20)
+            .fixedSize()
+            .floatingGlass(RoundedRectangle(cornerRadius: 22, style: .continuous))
+        }
+    }
+
+    private func section(_ s: Section, keyWidth: CGFloat) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(s.title.uppercased())
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(.secondary)
+            ForEach(s.rows.indices, id: \.self) { i in
+                HStack(spacing: 10) {
+                    HStack(spacing: 3) {
+                        ForEach(s.rows[i].keys, id: \.self) { k in
+                            Text(k)
+                                .font(.system(size: 11, weight: .medium, design: .rounded))
+                                .padding(.horizontal, 5)
+                                .frame(minWidth: 20, minHeight: 19)
+                                .background(Color.primary.opacity(0.1), in: RoundedRectangle(cornerRadius: 5))
+                        }
+                    }
+                    .frame(width: keyWidth, alignment: .leading)
+                    Text(s.rows[i].label).font(.system(size: 12))
+                }
+            }
+        }
     }
 }
 
@@ -497,6 +658,7 @@ struct EditorRootView: View {
 /// again while active (or right-clicking) lists the rest.
 struct ToolPalette: View {
     @ObservedObject var state: EditorState
+    @Namespace private var highlight
 
     private static let sections: [[[Tool]]] = [
         [[.select]],
@@ -516,6 +678,7 @@ struct ToolPalette: View {
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 6)
+        .animation(.snappy(duration: 0.25), value: state.tool)
         .floatingGlass(Capsule())
     }
 
@@ -529,7 +692,10 @@ struct ToolPalette: View {
                 .font(.system(size: 15, weight: .medium))
                 .frame(width: 34, height: 30)
                 .foregroundStyle(active ? Color.white : Color.primary)
-                .background(active ? Color.accentColor : .clear, in: Capsule())
+                .background {
+                    if active { Capsule().fill(Color.accentColor).matchedGeometryEffect(id: "selection", in: highlight) }
+                }
+                .hoverHighlight(!active)
                 .overlay(alignment: .bottomTrailing) {
                     if group.count > 1 {
                         Image(systemName: "chevron.down")
@@ -637,6 +803,7 @@ struct InspectorBar: View {
             label()
                 .frame(width: 30, height: 24)
                 .background(selected ? Color.primary.opacity(0.14) : .clear, in: Capsule())
+                .hoverHighlight(!selected)
                 .contentShape(Capsule())
         }
         .buttonStyle(.plain)
@@ -664,6 +831,7 @@ struct CropBar: View {
                             .padding(.horizontal, 10)
                             .frame(height: 24)
                             .background(state.cropAspect == a ? Color.primary.opacity(0.14) : .clear, in: Capsule())
+                            .hoverHighlight(state.cropAspect != a)
                             .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
@@ -726,7 +894,7 @@ struct ZoomPill: View {
 
     private func button(_ symbol: String, help: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Image(systemName: symbol).frame(width: 26, height: 26).contentShape(Rectangle())
+            Image(systemName: symbol).frame(width: 26, height: 26).contentShape(Rectangle()).hoverHighlight()
         }
         .buttonStyle(.plain)
         .help(help)

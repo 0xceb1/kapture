@@ -24,22 +24,24 @@ enum Tool: String, CaseIterable, Identifiable {
         }
     }
 
-    var title: String {
+    var name: String {
         switch self {
-        case .select: return "Select / Move (V)"
-        case .arrow: return "Arrow (A)"
-        case .line: return "Line (L)"
-        case .rect: return "Rectangle (R)"
-        case .ellipse: return "Ellipse (O)"
-        case .pen: return "Pen (P)"
-        case .highlighter: return "Highlighter (H)"
-        case .text: return "Text (T)"
-        case .counter: return "Counter (N)"
-        case .pixelate: return "Pixelate (X)"
-        case .blur: return "Blur (B)"
-        case .crop: return "Crop (C)"
+        case .select: return "Select / Move"
+        case .arrow: return "Arrow"
+        case .line: return "Line"
+        case .rect: return "Rectangle"
+        case .ellipse: return "Ellipse"
+        case .pen: return "Pen"
+        case .highlighter: return "Highlighter"
+        case .text: return "Text"
+        case .counter: return "Counter"
+        case .pixelate: return "Pixelate"
+        case .blur: return "Blur"
+        case .crop: return "Crop"
         }
     }
+
+    var title: String { "\(name) (\(shortcut.uppercased()))" }
 
     var shortcut: Character {
         switch self {

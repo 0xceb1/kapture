@@ -407,6 +407,14 @@ final class EditorCanvas: NSView, NSTextFieldDelegate {
 
     override func keyDown(with event: NSEvent) {
         let mods = event.modifierFlags.intersection([.command, .option, .control])
+        if state.showShortcuts, Int(event.keyCode) == kVK_Escape || event.characters == "?" {
+            state.showShortcuts = false
+            return
+        }
+        if mods.isEmpty, event.characters == "?" {
+            state.showShortcuts = true
+            return
+        }
         switch Int(event.keyCode) {
         case kVK_Delete, kVK_ForwardDelete:
             deleteSelection()
@@ -461,6 +469,11 @@ final class EditorCanvas: NSView, NSTextFieldDelegate {
     @objc func saveImage(_ sender: Any?) { controller?.save() }
     @objc func saveImageAs(_ sender: Any?) { controller?.saveAs() }
     @objc func finishEditing(_ sender: Any?) { controller?.done() }
+    @objc func zoomIn(_ sender: Any?) { controller?.zoom(by: 1.25) }
+    @objc func zoomOut(_ sender: Any?) { controller?.zoom(by: 1 / 1.25) }
+    @objc func zoomToActualSize(_ sender: Any?) { controller?.actualSize() }
+    @objc func zoomToFit(_ sender: Any?) { controller?.fitZoom() }
+    @objc func toggleShortcuts(_ sender: Any?) { state.showShortcuts.toggle() }
 }
 
 // MARK: - Crop
