@@ -10,10 +10,16 @@ final class ThumbnailManager {
     private let margin: CGFloat = 18
     private let spacing: CGFloat = 12
 
-    func show(_ item: CaptureItem) {
+    func show(_ item: CaptureItem, autoSave: Bool = false) {
         let entry = ThumbnailEntry(item: item, manager: self)
+        entry.pendingSave = autoSave
         entries.insert(entry, at: 0)
-        while entries.count > maxVisible { entries.removeLast().panel.orderOut(nil) }
+        while entries.count > maxVisible {
+            let old = entries.removeLast()
+            old.cancelTimer()
+            old.savePendingIfNeeded()
+            old.panel.orderOut(nil)
+        }
         let screen = NSScreen.underMouse
         let vf = screen.visibleFrame
         // start just outside the right edge, then slide in
@@ -42,7 +48,7 @@ final class ThumbnailManager {
     }
 
     func removeAll() {
-        for e in entries { e.cancelTimer(); e.panel.orderOut(nil) }
+        for e in entries { e.cancelTimer(); e.savePendingIfNeeded(); e.panel.orderOut(nil) }
         entries.removeAll()
     }
 
@@ -73,6 +79,9 @@ final class ThumbnailEntry {
     private var hovering = false
     private var dragging = false
     let hover = Box(false)
+    /// Auto-save deferred until the preview goes away, like macOS: timing out, Save, Pin and OCR write the
+    /// file; Copy, dragging it into another app, Save As and Annotate (the editor saves on Done) don't.
+    var pendingSave = false
 
     init(item: CaptureItem, manager: ThumbnailManager) {
         self.item = item
@@ -128,12 +137,22 @@ final class ThumbnailEntry {
 
     // MARK: Actions
 
-    func close() { manager?.remove(self) }
+    func close(save: Bool = true) {
+        if save { savePendingIfNeeded() }
+        pendingSave = false
+        manager?.remove(self)
+    }
+
+    func savePendingIfNeeded() {
+        guard pendingSave, item.fileURL == nil else { return }
+        pendingSave = false
+        do { _ = try item.saveToDefaultFolder() } catch { Toast.show("Save failed: \(error.localizedDescription)") }
+    }
 
     func copy() {
         ImageUtils.copyToPasteboard(item.image, pps: item.pps)
         Toast.show("Copied to clipboard")
-        close()
+        close(save: false)
     }
 
     func save() {
@@ -147,7 +166,7 @@ final class ThumbnailEntry {
                 Toast.show("Save failed: \(error.localizedDescription)")
             }
         }
-        close()
+        close(save: false)
     }
 
     func saveAs() {
@@ -163,7 +182,7 @@ final class ThumbnailEntry {
         do {
             try ImageUtils.save(item.image, pps: item.pps, to: url)
             item.fileURL = url
-            close()
+            close(save: false)
         } catch {
             Toast.show("Save failed: \(error.localizedDescription)")
             scheduleDismiss()
@@ -171,7 +190,7 @@ final class ThumbnailEntry {
     }
 
     func edit() {
-        close()
+        close(save: false)
         EditorWindowController.open(item: item)
     }
 
@@ -200,7 +219,7 @@ final class ThumbnailEntry {
         dragging = false
         hovering = false
         if accepted {
-            close()
+            close(save: false)
         } else {
             NSAnimationContext.runAnimationGroup { $0.duration = 0.15; panel.animator().alphaValue = 1 }
             scheduleDismiss()

@@ -23,6 +23,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// Write any screenshots whose previews are still on screen.
+    func applicationWillTerminate(_ notification: Notification) {
+        ThumbnailManager.shared.removeAll()
+    }
+
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         SettingsWindow.show()
         return true

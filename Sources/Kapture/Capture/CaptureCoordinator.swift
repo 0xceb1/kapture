@@ -148,20 +148,21 @@ final class CaptureCoordinator {
 
     // MARK: After capture
 
-    /// Standard post-capture pipeline: sound → clipboard → save → bottom-right preview.
+    /// Standard post-capture pipeline: sound → clipboard → bottom-right preview → save.
+    /// With the preview on, saving is deferred to it (like macOS) so copying or dragging it out skips the file.
     func deliver(image: CGImage, pps: CGFloat, originRect: NSRect?) {
         let item = CaptureItem(image: image, pps: pps, originRect: originRect)
         ImageUtils.playShutter()
         if Prefs.copyToClipboard { ImageUtils.copyToPasteboard(image, pps: pps) }
+        addToHistory(item)
+        if Prefs.showThumbnail {
+            ThumbnailManager.shared.show(item, autoSave: Prefs.saveToFile)
+            return
+        }
         if Prefs.saveToFile {
             do { _ = try item.saveToDefaultFolder() } catch { Toast.show("Save failed: \(error.localizedDescription)") }
         }
-        addToHistory(item)
-        if Prefs.showThumbnail {
-            ThumbnailManager.shared.show(item)
-        } else if Prefs.copyToClipboard {
-            Toast.show("Screenshot copied to clipboard")
-        }
+        if Prefs.copyToClipboard { Toast.show("Screenshot copied to clipboard") }
     }
 
     func addToHistory(_ item: CaptureItem) {
