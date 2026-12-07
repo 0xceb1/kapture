@@ -15,7 +15,18 @@ final class EditorState: ObservableObject {
     @Published var zoomText = "100%"
     /// Tool of the selected annotation, if any (its style is what the inspector edits).
     @Published var selectedTool: Tool?
+    @Published var cropAspect: CropAspect = .free
+    @Published var cropPortrait = false
     private(set) var recentTools: [Tool] = [.arrow]
+
+    /// The tool to return to after cropping.
+    var previousTool: Tool { recentTools.first { $0 != .crop } ?? .arrow }
+
+    func cropRatio(for size: CGSize) -> CGFloat? {
+        guard let r = cropAspect.ratio(for: size) else { return nil }
+        // Original follows the image; fixed ratios are landscape unless flipped.
+        return cropAspect == .original || !cropPortrait ? r : 1 / r
+    }
 
     static let palette: [NSColor] = [.systemRed, .systemOrange, .systemYellow, .systemGreen, .systemBlue,
                                      .systemPurple, .black, .white]
@@ -33,6 +44,34 @@ final class EditorState: ObservableObject {
     func representative(of group: [Tool]) -> Tool {
         recentTools.first(where: group.contains) ?? group[0]
     }
+}
+
+enum CropAspect: String, CaseIterable, Identifiable {
+    case free, original, square, fourThree, sixteenNine
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .free: "Free"
+        case .original: "Original"
+        case .square: "1:1"
+        case .fourThree: "4:3"
+        case .sixteenNine: "16:9"
+        }
+    }
+
+    func ratio(for size: CGSize) -> CGFloat? {
+        switch self {
+        case .free: nil
+        case .original: size.width / max(size.height, 1)
+        case .square: 1
+        case .fourThree: 4 / 3
+        case .sixteenNine: 16 / 9
+        }
+    }
+
+    var canFlip: Bool { self == .fourThree || self == .sixteenNine }
 }
 
 /// Centers the canvas in the part of the scroll view not covered by the toolbar and floating bars.
@@ -117,7 +156,10 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSTool
             p.dropFirst().sink { [weak self] in DispatchQueue.main.async { self?.canvas.applyStyleToSelection() } }
                 .store(in: &bag)
         }
-        state.$tool.dropFirst().sink { [weak self] _ in DispatchQueue.main.async { self?.canvas.commitText() } }
+        state.$tool.dropFirst().sink { [weak self] _ in DispatchQueue.main.async { self?.canvas.toolDidChange() } }
+            .store(in: &bag)
+        state.$cropAspect.combineLatest(state.$cropPortrait).dropFirst()
+            .sink { [weak self] _ in DispatchQueue.main.async { self?.canvas.applyCropAspect() } }
             .store(in: &bag)
         documentChanged()
     }
@@ -285,9 +327,12 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSTool
 
     // MARK: Output
 
+    /// The image as it would be saved, including a crop that hasn't been applied yet.
     private func rendered() -> CGImage {
         canvas.clearTransientState()
-        return doc.export()
+        let img = doc.export()
+        guard canvas.hasPendingCrop, let r = canvas.cropRect, let cropped = img.cropping(to: r.integral) else { return img }
+        return cropped
     }
 
     func copyImage() {
@@ -350,7 +395,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSTool
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         canvas.clearTransientState()
-        guard doc.dirty else { return true }
+        guard doc.dirty || canvas.hasPendingCrop else { return true }
         let alert = NSAlert()
         alert.messageText = "Keep your annotations?"
         alert.informativeText = "Save copies the image to the clipboard and writes it back to the screenshot file."
@@ -429,14 +474,18 @@ struct EditorRootView: View {
             .ignoresSafeArea()
             .overlay(alignment: .bottom) {
                 VStack(spacing: 8) {
-                    if let tool = state.styledTool {
-                        InspectorBar(state: state, tool: tool, onCustomColor: controller.showColorPanel)
-                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                    Group {
+                        if state.tool == .crop {
+                            CropBar(state: state, canvas: controller.canvas)
+                        } else if let tool = state.styledTool {
+                            InspectorBar(state: state, tool: tool, onCustomColor: controller.showColorPanel)
+                        }
                     }
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
                     ToolPalette(state: state)
                 }
                 .padding(.bottom, 14)
-                .animation(.snappy(duration: 0.2), value: state.styledTool)
+                .animation(.snappy(duration: 0.2), value: state.tool == .crop ? nil : state.styledTool)
             }
             .overlay(alignment: .bottomTrailing) {
                 ZoomPill(state: state, controller: controller).padding(14)
@@ -597,6 +646,61 @@ struct InspectorBar: View {
         guard let a = c.usingColorSpace(.sRGB), let b = state.color.usingColorSpace(.sRGB) else { return false }
         return abs(a.redComponent - b.redComponent) < 0.01 && abs(a.greenComponent - b.greenComponent) < 0.01
             && abs(a.blueComponent - b.blueComponent) < 0.01
+    }
+}
+
+/// Crop options: aspect ratio, orientation, cancel / apply (Esc / Return).
+struct CropBar: View {
+    @ObservedObject var state: EditorState
+    let canvas: EditorCanvas
+
+    var body: some View {
+        HStack(spacing: 10) {
+            HStack(spacing: 2) {
+                ForEach(CropAspect.allCases) { a in
+                    Button { state.cropAspect = a } label: {
+                        Text(a.title)
+                            .font(.system(size: 12, weight: .medium))
+                            .padding(.horizontal, 10)
+                            .frame(height: 24)
+                            .background(state.cropAspect == a ? Color.primary.opacity(0.14) : .clear, in: Capsule())
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            Button { state.cropPortrait.toggle() } label: {
+                Image(systemName: state.cropPortrait ? "rectangle.portrait" : "rectangle")
+                    .frame(width: 30, height: 24)
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .disabled(!state.cropAspect.canFlip)
+            .opacity(state.cropAspect.canFlip ? 1 : 0.35)
+            .help("Portrait / landscape")
+
+            Divider().frame(height: 18)
+
+            Button("Cancel") { canvas.cancelCrop() }
+                .buttonStyle(.plain)
+                .font(.system(size: 12, weight: .medium))
+                .padding(.horizontal, 6)
+                .help("Esc")
+            Button { canvas.applyCrop() } label: {
+                Text("Crop")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 12)
+                    .frame(height: 24)
+                    .background(Color.accentColor, in: Capsule())
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .help("Return")
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .floatingGlass(Capsule())
     }
 }
 
