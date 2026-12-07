@@ -6,6 +6,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         Prefs.registerDefaults()
+        CaptureItem.removeTempFiles()  // leftovers from a previous run (e.g. after a crash)
         setupMainMenu()
 
         if SelfTest.runIfRequested() { return }
@@ -26,6 +27,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Write any screenshots whose previews are still on screen.
     func applicationWillTerminate(_ notification: Notification) {
         ThumbnailManager.shared.removeAll()
+        CaptureItem.removeTempFiles()
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {

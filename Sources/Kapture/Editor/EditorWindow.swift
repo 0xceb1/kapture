@@ -103,6 +103,10 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSTool
     private var undoItem: NSToolbarItem?
     private var redoItem: NSToolbarItem?
     private var sharePicker: NSSharingServicePicker?
+    /// One share file per editor (own folder, so the name matches the screenshot), overwritten on each use.
+    private lazy var shareURL = CaptureItem.tempDirectory
+        .appendingPathComponent("share-\(UUID().uuidString)", isDirectory: true)
+        .appendingPathComponent(ImageUtils.fileName(for: item.date) + ".png")
 
     static func open(item: CaptureItem) {
         let c = EditorWindowController(item: item)
@@ -427,7 +431,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSTool
 extension EditorWindowController: NSMenuDelegate {
     /// Rebuilds the system Share submenu with the current rendering each time the menu opens.
     func menuNeedsUpdate(_ menu: NSMenu) {
-        guard let url = CaptureItem(image: rendered(), pps: doc.pps).dragURL() else { return }
+        guard let url = try? ImageUtils.save(rendered(), pps: doc.pps, to: shareURL, format: .png) else { return }
         let picker = NSSharingServicePicker(items: [url])
         sharePicker = picker
         menu.removeItem(at: menu.numberOfItems - 1)

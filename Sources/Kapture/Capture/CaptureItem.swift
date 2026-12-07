@@ -13,6 +13,11 @@ final class CaptureItem: Identifiable {
     var originRect: NSRect?
     private var tempURL: URL?
 
+    /// Scratch files for drag & drop and sharing; cleared at launch and quit.
+    static let tempDirectory = FileManager.default.temporaryDirectory.appendingPathComponent("Kapture", isDirectory: true)
+
+    static func removeTempFiles() { try? FileManager.default.removeItem(at: tempDirectory) }
+
     init(image: CGImage, pps: CGFloat, originRect: NSRect? = nil) {
         self.image = image
         self.pps = pps
@@ -26,8 +31,7 @@ final class CaptureItem: Identifiable {
     func dragURL() -> URL? {
         if let fileURL, FileManager.default.fileExists(atPath: fileURL.path) { return fileURL }
         if let tempURL { return tempURL }
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("Kapture", isDirectory: true)
-        let url = dir.appendingPathComponent(ImageUtils.fileName(for: date) + ".png")
+        let url = Self.tempDirectory.appendingPathComponent(ImageUtils.fileName(for: date) + ".png")
         do {
             try ImageUtils.save(image, pps: pps, to: url, format: .png)
             tempURL = url
