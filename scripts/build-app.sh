@@ -61,7 +61,12 @@ fi
 echo "Built $APP"
 
 if [ "${1:-}" = "--install" ]; then
-  pkill -x Kapture 2>/dev/null || true
+  # Quit normally first so pending saves (e.g. a floating preview still on screen) are written.
+  if pgrep -x Kapture >/dev/null; then
+    osascript -e 'quit app "Kapture"' 2>/dev/null || true
+    for _ in {1..20}; do pgrep -x Kapture >/dev/null || break; sleep 0.25; done
+    pkill -x Kapture 2>/dev/null || true
+  fi
   rm -rf /Applications/Kapture.app
   cp -R "$APP" /Applications/
   echo "Installed to /Applications/Kapture.app"
