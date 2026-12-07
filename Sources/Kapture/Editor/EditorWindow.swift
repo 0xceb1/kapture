@@ -474,13 +474,13 @@ extension View {
 
 struct HoverHighlight: ViewModifier {
     let enabled: Bool
-    @State private var hovering = false
+    @StateObject private var hovering = Box(false)  // not @State: keeps the project buildable with CLT only
 
     func body(content: Content) -> some View {
         content
-            .background(enabled && hovering ? Color.primary.opacity(0.08) : .clear, in: Capsule())
-            .onHover { hovering = $0 }
-            .animation(.easeOut(duration: 0.12), value: hovering)
+            .background(enabled && hovering.value ? Color.primary.opacity(0.08) : .clear, in: Capsule())
+            .onHover { hovering.value = $0 }
+            .animation(.easeOut(duration: 0.12), value: hovering.value)
     }
 }
 
