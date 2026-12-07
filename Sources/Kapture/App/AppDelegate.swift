@@ -51,6 +51,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let saveAs = fileMenu.addItem(withTitle: "Save As…", action: #selector(EditorCanvas.saveImageAs(_:)), keyEquivalent: "s")
         saveAs.keyEquivalentModifierMask = [.command, .shift]
         fileMenu.addItem(withTitle: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        let done = fileMenu.addItem(withTitle: "Done", action: #selector(EditorCanvas.finishEditing(_:)), keyEquivalent: "\r")
+        done.keyEquivalentModifierMask = [.command]
         fileItem.submenu = fileMenu
         main.addItem(fileItem)
 

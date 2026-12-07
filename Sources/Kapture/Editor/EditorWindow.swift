@@ -4,36 +4,55 @@ import SwiftUI
 
 @MainActor
 final class EditorState: ObservableObject {
-    @Published var tool: Tool = .arrow
+    @Published var tool: Tool = .arrow {
+        didSet { recentTools.removeAll { $0 == tool }; recentTools.insert(tool, at: 0) }
+    }
     @Published var color: NSColor = .systemRed
     @Published var sizeLevel: Int = 1
     @Published var filled = false
     @Published var canUndo = false
     @Published var canRedo = false
     @Published var zoomText = "100%"
-    @Published var imageInfo = ""
+    /// Tool of the selected annotation, if any (its style is what the inspector edits).
+    @Published var selectedTool: Tool?
+    private(set) var recentTools: [Tool] = [.arrow]
 
     static let palette: [NSColor] = [.systemRed, .systemOrange, .systemYellow, .systemGreen, .systemBlue,
                                      .systemPurple, .black, .white]
 
     var strokeWidthPoints: CGFloat { [2, 4, 7][sizeLevel] }
     var fontSizePoints: CGFloat { [14, 20, 30][sizeLevel] }
+
+    /// The tool whose style the inspector shows, or nil when the current tool has no style options.
+    var styledTool: Tool? {
+        let t = selectedTool ?? tool
+        return t.isStyled ? t : nil
+    }
+
+    /// The tool a grouped toolbar button stands for: the active one, else the group's most recently used.
+    func representative(of group: [Tool]) -> Tool {
+        recentTools.first(where: group.contains) ?? group[0]
+    }
 }
 
+/// Centers the canvas in the part of the scroll view not covered by the toolbar and floating bars.
 final class CenteringClipView: NSClipView {
     override func constrainBoundsRect(_ proposedBounds: NSRect) -> NSRect {
         var r = super.constrainBoundsRect(proposedBounds)
-        guard let doc = documentView else { return r }
-        let f = doc.frame
-        if r.width > f.width { r.origin.x = (f.width - r.width) / 2 }
-        if r.height > f.height { r.origin.y = (f.height - r.height) / 2 }
+        guard let doc = documentView, let sv = enclosingScrollView else { return r }
+        let f = doc.frame, ins = sv.contentInsets, m = sv.magnification
+        let aw = r.width - (ins.left + ins.right) / m, ah = r.height - (ins.top + ins.bottom) / m
+        if f.width < aw { r.origin.x = -ins.left / m - (aw - f.width) / 2 }
+        if f.height < ah { r.origin.y = -ins.top / m - (ah - f.height) / 2 }  // flipped: y grows downward
         return r
     }
 }
 
 @MainActor
-final class EditorWindowController: NSWindowController, NSWindowDelegate {
+final class EditorWindowController: NSWindowController, NSWindowDelegate, NSToolbarDelegate {
     private static var open: [EditorWindowController] = []
+    /// Space reserved under the canvas for the floating tool palette and inspector.
+    static let bottomChrome: CGFloat = 104
 
     let item: CaptureItem
     let doc: EditorDocument
@@ -41,6 +60,9 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate {
     let canvas: EditorCanvas
     let scrollView: NSScrollView
     private var bag: Set<AnyCancellable> = []
+    private var undoItem: NSToolbarItem?
+    private var redoItem: NSToolbarItem?
+    private var sharePicker: NSSharingServicePicker?
 
     static func open(item: CaptureItem) {
         let c = EditorWindowController(item: item)
@@ -54,13 +76,21 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate {
         canvas = EditorCanvas(doc: doc, state: state)
         scrollView = NSScrollView()
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1000, height: 700),
-                              styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
+                              styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+                              backing: .buffered, defer: false)
         window.title = "Kapture Editor"
         window.isReleasedWhenClosed = false
-        window.minSize = NSSize(width: 1080, height: 420)
+        window.minSize = NSSize(width: 640, height: 420)
         window.tabbingMode = .disallowed
+        window.toolbarStyle = .unified
         super.init(window: window)
         window.delegate = self
+
+        let toolbar = NSToolbar(identifier: "KaptureEditor")
+        toolbar.delegate = self
+        toolbar.displayMode = .iconOnly
+        toolbar.allowsUserCustomization = false
+        window.toolbar = toolbar
 
         scrollView.contentView = CenteringClipView()
         scrollView.documentView = canvas
@@ -70,8 +100,10 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate {
         scrollView.allowsMagnification = true
         scrollView.minMagnification = 0.05
         scrollView.maxMagnification = 8
+        scrollView.automaticallyAdjustsContentInsets = false
         scrollView.drawsBackground = true
-        scrollView.backgroundColor = NSColor(white: 0.18, alpha: 1)
+        scrollView.backgroundColor = NSColor(name: nil) { $0.bestMatch(from: [.darkAqua]) != nil
+            ? NSColor(white: 0.11, alpha: 1) : NSColor(white: 0.9, alpha: 1) }
         canvas.controller = self
 
         window.contentView = NSHostingView(rootView: EditorRootView(state: state, controller: self))
@@ -79,12 +111,12 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate {
         NotificationCenter.default.publisher(for: NSScrollView.didEndLiveMagnifyNotification, object: scrollView)
             .sink { [weak self] _ in self?.updateZoomText() }
             .store(in: &bag)
-        state.$color.dropFirst().sink { [weak self] _ in DispatchQueue.main.async { self?.canvas.applyStyleToSelection() } }
-            .store(in: &bag)
-        state.$sizeLevel.dropFirst().sink { [weak self] _ in DispatchQueue.main.async { self?.canvas.applyStyleToSelection() } }
-            .store(in: &bag)
-        state.$filled.dropFirst().sink { [weak self] _ in DispatchQueue.main.async { self?.canvas.applyStyleToSelection() } }
-            .store(in: &bag)
+        for p in [state.$color.map { _ in () }.eraseToAnyPublisher(),
+                  state.$sizeLevel.map { _ in () }.eraseToAnyPublisher(),
+                  state.$filled.map { _ in () }.eraseToAnyPublisher()] {
+            p.dropFirst().sink { [weak self] in DispatchQueue.main.async { self?.canvas.applyStyleToSelection() } }
+                .store(in: &bag)
+        }
         state.$tool.dropFirst().sink { [weak self] _ in DispatchQueue.main.async { self?.canvas.commitText() } }
             .store(in: &bag)
         documentChanged()
@@ -96,51 +128,156 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate {
         guard let window else { return }
         let screen = NSScreen.underMouse.visibleFrame
         let img = item.pointSize
-        let chrome = CGSize(width: 40, height: 110)
-        let w = min(max(img.width + chrome.width, 1080), max(screen.width * 0.92, 1080))
+        let chrome = CGSize(width: 80, height: 52 + Self.bottomChrome + 40)
+        let w = min(max(img.width + chrome.width, 800), max(screen.width * 0.92, 800))
         let h = min(max(img.height + chrome.height, 520), screen.height * 0.9)
         window.setFrame(NSRect(x: screen.midX - w / 2, y: screen.midY - h / 2, width: w, height: h), display: false)
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
+        let toolbarHeight = window.frame.height - window.contentLayoutRect.height
+        scrollView.contentInsets = NSEdgeInsets(top: toolbarHeight, left: 0, bottom: Self.bottomChrome, right: 0)
         DispatchQueue.main.async {
             self.fitZoom()
             window.makeFirstResponder(self.canvas)
         }
     }
 
+    // MARK: Toolbar
+
+    private enum ItemID {
+        static let undo = NSToolbarItem.Identifier("undo")
+        static let redo = NSToolbarItem.Identifier("redo")
+        static let share = NSToolbarItem.Identifier("share")
+        static let done = NSToolbarItem.Identifier("done")
+    }
+
+    func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        [ItemID.undo, ItemID.redo, .flexibleSpace, ItemID.share, ItemID.done]
+    }
+
+    func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        toolbarDefaultItemIdentifiers(toolbar)
+    }
+
+    func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier id: NSToolbarItem.Identifier,
+                 willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
+        func button(_ label: String, symbol: String, tip: String, action: Selector) -> NSToolbarItem {
+            let i = NSToolbarItem(itemIdentifier: id)
+            i.label = label
+            i.toolTip = tip
+            i.image = NSImage(systemSymbolName: symbol, accessibilityDescription: label)
+            i.isBordered = true
+            i.target = self
+            i.action = action
+            i.autovalidates = false
+            return i
+        }
+        switch id {
+        case ItemID.undo:
+            undoItem = button("Undo", symbol: "arrow.uturn.backward", tip: "Undo ⌘Z", action: #selector(undoAction))
+            return undoItem
+        case ItemID.redo:
+            redoItem = button("Redo", symbol: "arrow.uturn.forward", tip: "Redo ⇧⌘Z", action: #selector(redoAction))
+            return redoItem
+        case ItemID.share:
+            let i = NSMenuToolbarItem(itemIdentifier: id)
+            i.label = "Share"
+            i.toolTip = "Copy, save, pin, share…"
+            i.image = NSImage(systemSymbolName: "square.and.arrow.up", accessibilityDescription: "Share")
+            i.menu = shareMenu()
+            return i
+        case ItemID.done:
+            let i = NSToolbarItem(itemIdentifier: id)
+            i.label = "Done"
+            i.title = "Done"
+            i.toolTip = "Copy & save, then close ⌘↩"
+            i.isBordered = true
+            i.target = self
+            i.action = #selector(doneAction)
+            if #available(macOS 26, *) { i.style = .prominent }
+            return i
+        default:
+            return nil
+        }
+    }
+
+    @objc private func undoAction() { undo() }
+    @objc private func redoAction() { redo() }
+    @objc private func doneAction() { done() }
+
+    /// The editor the shared color panel reports to (its target isn't retained, so it's cleared on close).
+    private static weak var colorPanelOwner: EditorWindowController?
+
+    func showColorPanel() {
+        let p = NSColorPanel.shared
+        p.showsAlpha = true
+        p.color = state.color
+        p.setTarget(self)
+        Self.colorPanelOwner = self
+        p.setAction(#selector(colorPanelChanged(_:)))
+        p.orderFront(nil)
+    }
+
+    @objc private func colorPanelChanged(_ sender: NSColorPanel) { state.color = sender.color }
+
+    /// No key equivalents here: a toolbar menu would steal ⌘C from text fields. The main menu owns the shortcuts.
+    private func shareMenu() -> NSMenu {
+        let m = NSMenu()
+        m.delegate = self
+        func add(_ title: String, _ symbol: String, _ action: @escaping () -> Void) {
+            let i = ClosureMenuItem(title: title, handler: action)
+            i.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+            m.addItem(i)
+        }
+        add("Copy", "doc.on.doc") { [weak self] in self?.copyImage() }
+        add("Save As…", "square.and.arrow.down") { [weak self] in self?.saveAs() }
+        add("Pin to Screen", "pin") { [weak self] in self?.pin() }
+        add("Recognize Text", "text.viewfinder") { [weak self] in self?.ocr() }
+        m.addItem(.separator())
+        m.addItem(NSMenuItem(title: "Share", action: nil, keyEquivalent: ""))  // replaced in menuNeedsUpdate
+        return m
+    }
+
     // MARK: Zoom
 
     func fitZoom() {
         scrollView.layoutSubtreeIfNeeded()
-        let clip = scrollView.contentView.bounds.size
-        let clipSize = CGSize(width: clip.width * scrollView.magnification, height: clip.height * scrollView.magnification)
+        let ins = scrollView.contentInsets
+        let avail = CGSize(width: scrollView.bounds.width - ins.left - ins.right - 48,
+                           height: scrollView.bounds.height - ins.top - ins.bottom - 32)
         let doc = canvas.frame.size
-        guard doc.width > 0, doc.height > 0 else { return }
-        var mag = min((clipSize.width - 24) / doc.width, (clipSize.height - 24) / doc.height, 1)
+        guard doc.width > 0, doc.height > 0, avail.width > 0, avail.height > 0 else { return }
+        var mag = min(avail.width / doc.width, avail.height / doc.height, 1)
         if doc.height > doc.width * 2.5 {  // long screenshot: fit width and start at the top
-            mag = min((clipSize.width - 24) / doc.width, 1)
+            mag = min(avail.width / doc.width, 1)
         }
         scrollView.magnification = max(mag, scrollView.minMagnification)
-        canvas.scroll(.zero)
+        let clip = scrollView.contentView
+        let top = NSRect(origin: NSPoint(x: clip.bounds.minX, y: -ins.top / scrollView.magnification), size: clip.bounds.size)
+        clip.scroll(to: clip.constrainBoundsRect(top).origin)
+        scrollView.reflectScrolledClipView(clip)
         updateZoomText()
     }
 
     func zoom(by factor: CGFloat) {
-        scrollView.setMagnification(scrollView.magnification * factor, centeredAt: NSPoint(x: canvas.visibleRect.midX, y: canvas.visibleRect.midY))
+        zoom(to: scrollView.magnification * factor)
+    }
+
+    func zoom(to mag: CGFloat) {
+        scrollView.setMagnification(mag, centeredAt: NSPoint(x: canvas.visibleRect.midX, y: canvas.visibleRect.midY))
         updateZoomText()
     }
 
-    func actualSize() {
-        scrollView.magnification = 1
-        updateZoomText()
-    }
+    func actualSize() { zoom(to: 1) }
 
     private func updateZoomText() { state.zoomText = "\(Int((scrollView.magnification * 100).rounded()))%" }
 
     func documentChanged() {
         state.canUndo = doc.canUndo
         state.canRedo = doc.canRedo
-        state.imageInfo = "\(doc.base.width) × \(doc.base.height)"
+        undoItem?.isEnabled = doc.canUndo
+        redoItem?.isEnabled = doc.canRedo
+        window?.subtitle = "\(doc.base.width) × \(doc.base.height)"
     }
 
     func undo() { canvas.undo(nil) }
@@ -197,13 +334,6 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate {
         Task { await CaptureCoordinator.shared.runOCR(image: img, pps: pps) }
     }
 
-    func share(from view: NSView) {
-        let img = rendered()
-        let tmp = CaptureItem(image: img, pps: doc.pps)
-        guard let url = tmp.dragURL() else { return }
-        NSSharingServicePicker(items: [url]).show(relativeTo: view.bounds, of: view, preferredEdge: .minY)
-    }
-
     /// Copy (and save if auto-save is on) then close.
     func done() {
         let img = rendered()
@@ -239,7 +369,19 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
+        if Self.colorPanelOwner === self { NSColorPanel.shared.setTarget(nil) }
         EditorWindowController.open.removeAll { $0 === self }
+    }
+}
+
+extension EditorWindowController: NSMenuDelegate {
+    /// Rebuilds the system Share submenu with the current rendering each time the menu opens.
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        guard let url = CaptureItem(image: rendered(), pps: doc.pps).dragURL() else { return }
+        let picker = NSSharingServicePicker(items: [url])
+        sharePicker = picker
+        menu.removeItem(at: menu.numberOfItems - 1)
+        menu.addItem(picker.standardShareMenuItem)
     }
 }
 
@@ -251,23 +393,31 @@ struct ScrollContainer: NSViewRepresentable {
     func updateNSView(_ nsView: NSScrollView, context: Context) {}
 }
 
-/// Anchor view for the share picker.
-struct ShareButton: NSViewRepresentable {
-    let controller: EditorWindowController
-    func makeNSView(context: Context) -> NSButton {
-        let b = NSButton(image: NSImage(systemSymbolName: "square.and.arrow.up", accessibilityDescription: "Share")!,
-                         target: context.coordinator, action: #selector(Coordinator.tap(_:)))
-        b.bezelStyle = .texturedRounded
-        b.toolTip = "Share"
-        return b
+extension Tool {
+    /// Tools with color / size options.
+    var isStyled: Bool { [.arrow, .line, .rect, .ellipse, .pen, .highlighter, .text, .counter].contains(self) }
+}
+
+extension View {
+    /// Liquid Glass on macOS 26+, a material with a soft shadow before that.
+    @ViewBuilder func floatingGlass(_ shape: some Shape) -> some View {
+        if #available(macOS 26, *) {
+            glassEffect(.regular, in: shape)
+        } else {
+            background {
+                shape.fill(.regularMaterial)
+                    .overlay(shape.stroke(Color.primary.opacity(0.12), lineWidth: 0.5))
+                    .shadow(color: .black.opacity(0.25), radius: 10, y: 3)
+            }
+        }
     }
-    func updateNSView(_ nsView: NSButton, context: Context) {}
-    func makeCoordinator() -> Coordinator { Coordinator(controller: controller) }
-    @MainActor final class Coordinator: NSObject {
-        let controller: EditorWindowController
-        init(controller: EditorWindowController) { self.controller = controller }
-        @objc func tap(_ sender: NSButton) { controller.share(from: sender) }
-    }
+}
+
+/// Pops up a menu at the mouse (used where a SwiftUI `Menu` can't be styled like the surrounding buttons).
+@MainActor func popUpMenu(_ items: [NSMenuItem]) {
+    let m = NSMenu()
+    items.forEach(m.addItem)
+    m.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
 }
 
 struct EditorRootView: View {
@@ -275,111 +425,215 @@ struct EditorRootView: View {
     let controller: EditorWindowController
 
     var body: some View {
-        VStack(spacing: 0) {
-            toolbar
-            Divider()
-            ScrollContainer(view: controller.scrollView)
-            statusBar
+        ScrollContainer(view: controller.scrollView)
+            .ignoresSafeArea()
+            .overlay(alignment: .bottom) {
+                VStack(spacing: 8) {
+                    if let tool = state.styledTool {
+                        InspectorBar(state: state, tool: tool, onCustomColor: controller.showColorPanel)
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
+                    ToolPalette(state: state)
+                }
+                .padding(.bottom, 14)
+                .animation(.snappy(duration: 0.2), value: state.styledTool)
+            }
+            .overlay(alignment: .bottomTrailing) {
+                ZoomPill(state: state, controller: controller).padding(14)
+            }
+    }
+}
+
+/// Floating tool palette. Related tools share a button: it shows the group's last-used tool, and clicking it
+/// again while active (or right-clicking) lists the rest.
+struct ToolPalette: View {
+    @ObservedObject var state: EditorState
+
+    private static let sections: [[[Tool]]] = [
+        [[.select]],
+        [[.arrow], [.rect, .ellipse, .line], [.pen], [.highlighter]],
+        [[.text], [.counter]],
+        [[.pixelate, .blur], [.crop]],
+    ]
+
+    var body: some View {
+        HStack(spacing: 6) {
+            ForEach(Self.sections.indices, id: \.self) { i in
+                if i > 0 { Divider().frame(height: 20) }
+                HStack(spacing: 2) {
+                    ForEach(Self.sections[i], id: \.self) { group in groupButton(group) }
+                }
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .floatingGlass(Capsule())
+    }
+
+    private func groupButton(_ group: [Tool]) -> some View {
+        let tool = state.representative(of: group)
+        let active = group.contains(state.tool)
+        return Button {
+            if active, group.count > 1 { showMenu(group) } else { state.tool = tool }
+        } label: {
+            Image(systemName: tool.symbol)
+                .font(.system(size: 15, weight: .medium))
+                .frame(width: 34, height: 30)
+                .foregroundStyle(active ? Color.white : Color.primary)
+                .background(active ? Color.accentColor : .clear, in: Capsule())
+                .overlay(alignment: .bottomTrailing) {
+                    if group.count > 1 {
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 6, weight: .heavy))
+                            .foregroundStyle(active ? Color.white.opacity(0.85) : Color.secondary)
+                            .padding(.trailing, 4).padding(.bottom, 3)
+                    }
+                }
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .help(group.count > 1 ? group.map(\.title).joined(separator: " · ") : tool.title)
+        .contextMenu {
+            if group.count > 1 {
+                ForEach(group, id: \.self) { t in
+                    Button { state.tool = t } label: { Label(t.title, systemImage: t.symbol) }
+                }
+            }
         }
     }
 
-    private var toolbar: some View {
-        HStack(spacing: 8) {
-            HStack(spacing: 1) {
-                ForEach(Tool.allCases) { t in
-                    Button { state.tool = t } label: {
-                        Image(systemName: t.symbol)
-                            .font(.system(size: 14, weight: .medium))
-                            .frame(width: 26, height: 26)
-                            .background(RoundedRectangle(cornerRadius: 6)
-                                .fill(state.tool == t ? Color.accentColor.opacity(0.85) : Color.clear))
-                            .foregroundStyle(state.tool == t ? Color.white : Color.primary)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .help(t.title)
-                }
-            }
+    private func showMenu(_ group: [Tool]) {
+        popUpMenu(group.map { t in
+            let i = ClosureMenuItem(title: t.title) { [state] in state.tool = t }
+            i.image = NSImage(systemSymbolName: t.symbol, accessibilityDescription: nil)
+            i.state = state.tool == t ? .on : .off
+            return i
+        })
+    }
+}
 
-            Divider().frame(height: 22)
+/// Style options for the current tool (or the selected annotation): color, size, fill.
+struct InspectorBar: View {
+    @ObservedObject var state: EditorState
+    let tool: Tool
+    let onCustomColor: () -> Void
 
-            HStack(spacing: 3) {
+    var body: some View {
+        HStack(spacing: 10) {
+            HStack(spacing: 5) {
                 ForEach(Array(EditorState.palette.enumerated()), id: \.offset) { _, c in
                     Button { state.color = c } label: {
                         Circle()
                             .fill(Color(nsColor: c))
-                            .frame(width: 15, height: 15)
-                            .overlay(Circle().strokeBorder(Color.primary.opacity(0.25), lineWidth: 1))
-                            .overlay(Circle().strokeBorder(Color.accentColor, lineWidth: isSelected(c) ? 2.5 : 0).padding(-3))
+                            .frame(width: 16, height: 16)
+                            .overlay(Circle().strokeBorder(Color.primary.opacity(0.2), lineWidth: 1))
+                            .padding(3)
+                            .overlay(Circle().strokeBorder(Color.primary, lineWidth: isSelected(c) ? 2 : 0))
+                            .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
                 }
-                ColorPicker("", selection: Binding(get: { Color(nsColor: state.color) },
-                                                   set: { state.color = NSColor($0) }), supportsOpacity: true)
-                    .labelsHidden()
-                    .frame(width: 30)
+                customColorButton
             }
 
-            Picker("", selection: $state.sizeLevel) {
-                Text("S").tag(0)
-                Text("M").tag(1)
-                Text("L").tag(2)
+            Divider().frame(height: 18)
+
+            HStack(spacing: 2) {
+                ForEach(0..<3) { level in
+                    chip(selected: state.sizeLevel == level) { state.sizeLevel = level } label: { sizeGlyph(level) }
+                        .help(["Small", "Medium", "Large"][level])
+                }
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .frame(width: 88)
-            .help("Line width / font size")
 
-            Toggle(isOn: $state.filled) { Image(systemName: "square.fill") }
-                .toggleStyle(.button)
-                .help("Fill rectangles / ellipses")
-
-            Divider().frame(height: 22)
-
-            Button { controller.undo() } label: { Image(systemName: "arrow.uturn.backward") }
-                .disabled(!state.canUndo).help("Undo ⌘Z")
-            Button { controller.redo() } label: { Image(systemName: "arrow.uturn.forward") }
-                .disabled(!state.canRedo).help("Redo ⇧⌘Z")
-
-            Spacer(minLength: 4)
-
-            Button { controller.ocr() } label: { Image(systemName: "text.viewfinder") }.help("Recognize text")
-            Button { controller.pin() } label: { Image(systemName: "pin") }.help("Pin to screen")
-            ShareButton(controller: controller).frame(width: 30, height: 24)
-            Button { controller.saveAs() } label: { Image(systemName: "square.and.arrow.down") }.help("Save As… ⇧⌘S")
-            Button { controller.copyImage() } label: { Image(systemName: "doc.on.doc") }.help("Copy ⌘C")
-            Button("Done") { controller.done() }
-                .keyboardShortcut(.return, modifiers: [.command])
-                .buttonStyle(.borderedProminent)
-                .help("Copy & save, then close ⌘↩")
+            if tool == .rect || tool == .ellipse {
+                Divider().frame(height: 18)
+                HStack(spacing: 2) {
+                    chip(selected: !state.filled) { state.filled = false } label: { Image(systemName: "square") }
+                        .help("Outline")
+                    chip(selected: state.filled) { state.filled = true } label: { Image(systemName: "square.fill") }
+                        .help("Filled")
+                }
+            }
         }
-        .controlSize(.regular)
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .background(.bar)
-    }
-
-    private var statusBar: some View {
-        HStack(spacing: 10) {
-            Text(state.imageInfo).monospacedDigit()
-            Text("·")
-            Text("Shift: constrain angle/ratio · ⌘-drag: move · Double-click text to edit · Delete: remove")
-            Spacer()
-            Button { controller.zoom(by: 1 / 1.25) } label: { Image(systemName: "minus.magnifyingglass") }.buttonStyle(.plain)
-            Button(state.zoomText) { controller.fitZoom() }.buttonStyle(.plain).monospacedDigit().help("Fit to window")
-            Button { controller.zoom(by: 1.25) } label: { Image(systemName: "plus.magnifyingglass") }.buttonStyle(.plain)
-            Button("1:1") { controller.actualSize() }.buttonStyle(.plain)
-        }
-        .font(.system(size: 11))
-        .foregroundStyle(.secondary)
         .padding(.horizontal, 12)
         .padding(.vertical, 5)
-        .background(.bar)
+        .floatingGlass(Capsule())
+    }
+
+    private var customColorButton: some View {
+        let custom = !EditorState.palette.contains(where: isSelected)
+        return Button(action: onCustomColor) {
+            Circle()
+                .fill(AngularGradient(colors: [.red, .yellow, .green, .cyan, .blue, .purple, .red], center: .center))
+                .frame(width: 16, height: 16)
+                .overlay { if custom { Circle().fill(Color(nsColor: state.color)).padding(3.5) } }
+                .padding(3)
+                .overlay(Circle().strokeBorder(Color.primary, lineWidth: custom ? 2 : 0))
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .help("Custom color…")
+    }
+
+    @ViewBuilder private func sizeGlyph(_ level: Int) -> some View {
+        if tool == .text || tool == .counter {
+            Text("A").font(.system(size: [10, 13, 17][level], weight: .semibold))
+        } else {
+            Capsule().frame(width: 16, height: [2, 3.5, 6][level])
+        }
+    }
+
+    private func chip(selected: Bool, action: @escaping () -> Void, @ViewBuilder label: () -> some View) -> some View {
+        Button(action: action) {
+            label()
+                .frame(width: 30, height: 24)
+                .background(selected ? Color.primary.opacity(0.14) : .clear, in: Capsule())
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
     }
 
     private func isSelected(_ c: NSColor) -> Bool {
         guard let a = c.usingColorSpace(.sRGB), let b = state.color.usingColorSpace(.sRGB) else { return false }
         return abs(a.redComponent - b.redComponent) < 0.01 && abs(a.greenComponent - b.greenComponent) < 0.01
             && abs(a.blueComponent - b.blueComponent) < 0.01
+    }
+}
+
+/// Zoom out / level (click for presets) / zoom in.
+struct ZoomPill: View {
+    @ObservedObject var state: EditorState
+    let controller: EditorWindowController
+
+    var body: some View {
+        HStack(spacing: 0) {
+            button("minus", help: "Zoom out") { controller.zoom(by: 1 / 1.25) }
+            Button(action: showPresets) {
+                Text(state.zoomText).monospacedDigit().frame(minWidth: 44, minHeight: 26).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Zoom presets")
+            button("plus", help: "Zoom in") { controller.zoom(by: 1.25) }
+        }
+        .font(.system(size: 12, weight: .medium))
+        .padding(.horizontal, 4)
+        .floatingGlass(Capsule())
+    }
+
+    private func button(_ symbol: String, help: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol).frame(width: 26, height: 26).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(help)
+    }
+
+    private func showPresets() {
+        let c = controller
+        popUpMenu([
+            ClosureMenuItem(title: "Zoom to Fit") { c.fitZoom() },
+            ClosureMenuItem(title: "Actual Size (100%)") { c.actualSize() },
+            ClosureMenuItem(title: "200%") { c.zoom(to: 2) },
+        ])
     }
 }

@@ -89,7 +89,9 @@ final class EditorCanvas: NSView, NSTextFieldDelegate {
     weak var controller: EditorWindowController?
 
     private var current: Annotation?
-    private(set) var selectedID: UUID?
+    private(set) var selectedID: UUID? {
+        didSet { state.selectedTool = selectedID.flatMap { id in doc.annotations.first { $0.id == id }?.tool } }
+    }
     private var dragLast: CGPoint?
     private var didSnapshotForDrag = false
     private var cropStart: CGPoint?
@@ -174,7 +176,8 @@ final class EditorCanvas: NSView, NSTextFieldDelegate {
         ctx.restoreGState()
     }
 
-    private func drawCheckerboard(_ rect: NSRect) {
+    private func drawCheckerboard(_ dirty: NSRect) {
+        let rect = dirty.intersection(bounds)  // dirty rects can extend past bounds (e.g. while the view has a shadow)
         NSColor(white: 0.96, alpha: 1).setFill()
         rect.fill()
         NSColor(white: 0.88, alpha: 1).setFill()
@@ -473,4 +476,5 @@ final class EditorCanvas: NSView, NSTextFieldDelegate {
     @objc func delete(_ sender: Any?) { deleteSelection() }
     @objc func saveImage(_ sender: Any?) { controller?.save() }
     @objc func saveImageAs(_ sender: Any?) { controller?.saveAs() }
+    @objc func finishEditing(_ sender: Any?) { controller?.done() }
 }
