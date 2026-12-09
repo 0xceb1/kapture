@@ -9,6 +9,7 @@ User-facing docs live in README.md; keep them in sync when behavior changes.
 swift build                              # debug build → .build/debug/Kapture
 ./scripts/build-app.sh                   # release .app → build/Kapture.app
 ./scripts/build-app.sh --install         # + quit running copy gracefully, replace /Applications/Kapture.app, launch
+swift scripts/make-icon.swift            # redraw Resources/AppIcon.icns (vector, edit the script to change it)
 ```
 
 - **Must stay buildable with the Command Line Tools alone** (build-app.sh falls back to CLT if the Xcode
